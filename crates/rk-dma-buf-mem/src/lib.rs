@@ -3,7 +3,7 @@ use nix::sys::mman::{mmap, munmap, MapFlags, ProtFlags};
 use nix::sys::stat::Mode;
 use std::ffi::c_void;
 use std::num::NonZeroUsize;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
 use std::os::fd::{FromRawFd as _, OwnedFd};
 use std::os::unix::io::{AsFd, AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -16,8 +16,7 @@ pub const DEFAULT_HEAP_PATH: &str = "/dev/dma_heap/system";
 
 /// Process-wide allocation policy, read once on first allocation.
 /// Set `RK_DMA_HEAP` before starting the process to select a board's contiguous
-/// heap when its devices have no IOMMU. There is deliberately no fallback: a
-/// fallback can hide an invalid DMA policy or an exhausted heap.
+/// heap when its devices have no IOMMU.
 pub fn default_heap_path() -> &'static Path {
     static HEAP_PATH: OnceLock<PathBuf> = OnceLock::new();
     HEAP_PATH.get_or_init(|| {
@@ -47,6 +46,16 @@ nix::ioctl_readwrite!(
     DmaHeapAllocationData
 );
 nix::ioctl_write_ptr!(dma_buf_sync, DMA_BUF_BASE, 0, DmaBufSync);
+// Rockchip CONFIG_DMABUF_PARTIAL ABI. Required: there is no whole-buffer fallback.
+nix::ioctl_write_ptr!(dma_buf_sync_partial, DMA_BUF_BASE, 2, DmaBufSyncPartial);
+
+#[repr(C)]
+struct DmaBufSyncPartial {
+    flags: u64,
+    offset: u32,
+    len: u32,
+}
+const _: () = assert!(std::mem::size_of::<DmaBufSyncPartial>() == 16);
 
 #[repr(C)]
 #[derive(Debug, Default)]
@@ -66,8 +75,8 @@ struct DmaBufSync {
 /// A DMA-BUF mapping which owns its FD. Imported mappings are read-only.
 ///
 /// CPU slices are available only through access guards. Callers must arrange
-/// device completion before CPU access and avoid submitting or recycling the
-/// buffer until all guards have dropped. SYNC handles cache maintenance and
+/// device completion for the accessed cache lines and avoid submitting those
+/// lines or recycling the buffer until all relevant guards have dropped. SYNC handles cache maintenance and
 /// registered implicit fences, not arbitrary device ownership or buffer reuse.
 #[derive(Debug)]
 pub struct MappedDmaBuffer {
@@ -117,6 +126,72 @@ impl MappedDmaBuffer {
         }
     }
 
+    /// Begins a read scope covering only `N` ascending, non-overlapping byte
+    /// ranges; the device may still write the rest of the buffer. The caller
+    /// owns the cache lines touched by the ranges until the guard drops.
+    /// Serialized with other read scopes like `read()`.
+    /// Requires the kernel's `DMA_BUF_IOCTL_SYNC_PARTIAL`; aborts without it.
+    pub fn read_ranges<const N: usize>(&self, ranges: [Range<usize>; N]) -> CpuReadRanges<'_, N> {
+        self.check_ranges(&ranges);
+        let lock = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_ranges(DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ, &ranges);
+        CpuReadRanges {
+            mapping: self,
+            ranges,
+            _lock: lock,
+        }
+    }
+
+    /// Ranges must be in bounds, ascending and non-overlapping; empty ones are allowed.
+    fn check_ranges(&self, ranges: &[Range<usize>]) {
+        let mut end = 0;
+        for r in ranges {
+            assert!(
+                end <= r.start && r.start <= r.end && r.end <= self.size,
+                "DMA-BUF range {r:?} out of bounds, unordered or overlapping (size {})",
+                self.size
+            );
+            assert!(
+                r.end <= u32::MAX as usize,
+                "DMA-BUF range {r:?} beyond the u32 sync ABI"
+            );
+            end = r.end;
+        }
+    }
+
+    fn sync_ranges(&self, flags: u64, ranges: &[Range<usize>]) {
+        for r in ranges.iter().filter(|r| !r.is_empty()) {
+            if let Err(e) = self.sync_range(flags, r) {
+                self.sync_failed("DMA_BUF_IOCTL_SYNC_PARTIAL", flags, e);
+            }
+        }
+    }
+
+    fn sync_range(&self, flags: u64, r: &Range<usize>) -> Result<(), nix::errno::Errno> {
+        let args = DmaBufSyncPartial {
+            flags,
+            offset: r.start as u32,
+            len: (r.end - r.start) as u32,
+        };
+        loop {
+            // SAFETY: owned fd, checked bounds and the kernel's 16-byte ABI.
+            match unsafe { dma_buf_sync_partial(self.fd.as_raw_fd(), &args) } {
+                Err(nix::errno::Errno::EINTR | nix::errno::Errno::EAGAIN) => continue,
+                result => return result.map(|_| ()),
+            }
+        }
+    }
+
+    fn sync_failed(&self, operation: &str, flags: u64, err: nix::errno::Errno) -> ! {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "fatal {operation}: fd={}, flags={flags:#x}: {err}",
+            self.fd.as_raw_fd()
+        );
+        std::process::abort();
+    }
+
     fn sync(&self, flags: u64) {
         let sync_data = DmaBufSync { flags };
         loop {
@@ -124,23 +199,7 @@ impl MappedDmaBuffer {
             match unsafe { dma_buf_sync(self.fd.as_raw_fd(), &sync_data) } {
                 Ok(_) => return,
                 Err(nix::errno::Errno::EINTR | nix::errno::Errno::EAGAIN) => continue,
-                Err(err) => {
-                    // A panic could kill only a worker, or panic again during
-                    // unwinding. Never continue with uncertain cache ownership.
-                    // Ignore diagnostic I/O errors so they cannot prevent abort.
-                    use std::io::Write;
-                    let operation = if flags & DMA_BUF_SYNC_END != 0 {
-                        "END"
-                    } else {
-                        "START"
-                    };
-                    let _ = writeln!(
-                        std::io::stderr().lock(),
-                        "fatal DMA_BUF_IOCTL_SYNC {operation}: fd={}, flags={flags:#x}: {err}",
-                        self.fd.as_raw_fd()
-                    );
-                    std::process::abort();
-                }
+                Err(err) => self.sync_failed("DMA_BUF_IOCTL_SYNC", flags, err),
             }
         }
     }
@@ -192,6 +251,63 @@ impl Drop for CpuReadAccess<'_> {
     fn drop(&mut self) {
         // The lock is released after END, when fields are dropped.
         self.mapping.sync(DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+    }
+}
+
+/// Read-only CPU access to `N` synchronized, ascending, disjoint ranges.
+#[must_use = "keep the guard alive for the entire CPU access"]
+pub struct CpuReadRanges<'a, const N: usize> {
+    mapping: &'a MappedDmaBuffer,
+    ranges: [Range<usize>; N],
+    _lock: MutexGuard<'a, ()>,
+}
+
+impl<const N: usize> CpuReadRanges<'_, N> {
+    /// One slice per range, in the order given.
+    pub fn slices(&self) -> [&[u8]; N] {
+        let base = self.mapping.ptr.as_ptr().cast::<u8>();
+        // SAFETY: ranges were checked to be in bounds after a successful
+        // START, and the slices cannot outlive this guard's borrow.
+        std::array::from_fn(|i| unsafe {
+            let r = &self.ranges[i];
+            slice::from_raw_parts(base.add(r.start), r.len())
+        })
+    }
+}
+
+impl<const N: usize> Drop for CpuReadRanges<'_, N> {
+    fn drop(&mut self) {
+        // The lock is released after END, when fields are dropped.
+        self.mapping
+            .sync_ranges(DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ, &self.ranges);
+    }
+}
+
+/// Write-only CPU access to `N` synchronized, ascending, disjoint ranges.
+#[must_use = "keep the guard alive for the entire CPU access"]
+pub struct CpuWriteRanges<'a, const N: usize> {
+    mapping: &'a mut MappedDmaBuffer,
+    ranges: [Range<usize>; N],
+}
+
+impl<const N: usize> CpuWriteRanges<'_, N> {
+    /// One mutable slice per range, in the order given. Like `write()`, do
+    /// not read previous contents through them.
+    pub fn slices(&mut self) -> [&mut [u8]; N] {
+        let base = self.mapping.ptr.as_ptr().cast::<u8>();
+        // SAFETY: ranges were checked to be in bounds and non-overlapping, and
+        // the slices cannot outlive this guard's exclusive borrow.
+        std::array::from_fn(|i| unsafe {
+            let r = &self.ranges[i];
+            slice::from_raw_parts_mut(base.add(r.start), r.len())
+        })
+    }
+}
+
+impl<const N: usize> Drop for CpuWriteRanges<'_, N> {
+    fn drop(&mut self) {
+        self.mapping
+            .sync_ranges(DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE, &self.ranges);
     }
 }
 
@@ -281,6 +397,24 @@ impl DmaBuffer {
     /// returned slice. Device submission must follow the guard's drop.
     pub fn write(&mut self) -> CpuWriteAccess<'_> {
         self.access_mut(DMA_BUF_SYNC_WRITE)
+    }
+
+    /// Begins write-only CPU access to `N` ascending, non-overlapping byte
+    /// ranges, leaving the rest of the buffer to the device. The caller owns
+    /// the cache lines touched by the ranges until the guard drops; END
+    /// publishes them before the caller may submit them to a device.
+    /// Requires the kernel's `DMA_BUF_IOCTL_SYNC_PARTIAL`; aborts without it.
+    pub fn write_ranges<const N: usize>(
+        &mut self,
+        ranges: [Range<usize>; N],
+    ) -> CpuWriteRanges<'_, N> {
+        self.mapping.check_ranges(&ranges);
+        self.mapping
+            .sync_ranges(DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, &ranges);
+        CpuWriteRanges {
+            mapping: &mut self.mapping,
+            ranges,
+        }
     }
 
     /// Begins CPU access which may read and modify existing contents.
