@@ -1,0 +1,346 @@
+name: CI
+
+# Compile check and crates.io release for the workspace crates.
+#
+# build: on every push, pull request and manual run, cross-build all crates
+# with all features for aarch64 against the newest SDK that br-external has
+# published to its GitHub Releases, inside leafkvm/leafkvm:dev. It also
+# compiles (but does not run) the tests, checks formatting when the image has
+# rustfmt, and dry-runs `cargo publish --workspace` so packaging problems
+# show up before a release.
+#
+# publish: on a pushed v* tag, after build succeeds, publish every crate to
+# crates.io with the CARGO_REGISTRY_TOKEN secret. The tag must equal the
+# workspace version (v0.7.1 for version 0.7.1). Crates whose version is
+# already on crates.io are skipped, so re-running the job after a partial
+# failure publishes the rest.
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Explicit bash runs steps with -o pipefail.
+defaults:
+  run:
+    shell: bash
+
+# A new push to a branch cancels its older runs; a release tag's run is never
+# cancelled halfway through publishing.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  IMAGE: leafkvm/leafkvm:dev
+  SDK_REPO: leafkvm/br-external
+
+jobs:
+  build:
+    name: Build (aarch64)
+    runs-on: ubuntu-24.04
+    if: github.event_name != 'push' || !github.event.deleted
+    timeout-minutes: 60
+    outputs:
+      sdk_tag: ${{ steps.sdk.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Host side of the container mounts (see .github/scripts/sdk-run.sh):
+      # the SDK (2.3 GiB unpacked), the cargo home and the target dir. The
+      # cache paths include BUILD_DIR, so keep it fixed.
+      - name: Prepare build directory
+        run: |
+          echo "BUILD_DIR=$RUNNER_TEMP/build" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP"/build/{sdk,cargo,target}
+
+      - name: Resolve latest SDK release
+        id: sdk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Newest published release whose dev-sdk.tar.zstd (or all of its
+          # .part-* pieces) has finished uploading. ($sdk is a jq variable.)
+          # shellcheck disable=SC2016
+          tag=$(gh api --paginate "repos/$SDK_REPO/releases?per_page=100" --jq '
+            .[] | select(.draft | not)
+            | [.assets[] | select(.name | test("^dev-sdk\\.tar\\.zstd(\\.part-[a-z]+)?$"))] as $sdk
+            | select(($sdk | length) > 0 and all($sdk[]; .state == "uploaded"))
+            | [.published_at, .tag_name] | @tsv' \
+            | sort -r | awk -F '\t' 'NR == 1 { print $2 }')
+          if [ -z "$tag" ]; then
+            echo "::error::No release of $SDK_REPO has a dev-sdk.tar.zstd asset"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "SDK release: $tag"
+
+      - name: Download and unpack SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SDK_TAG: ${{ steps.sdk.outputs.tag }}
+        run: .github/scripts/fetch-sdk.sh "$SDK_TAG"
+
+      - name: Check SDK gcc against .envrc
+        env:
+          SDK_TAG: ${{ steps.sdk.outputs.tag }}
+        run: |
+          gcc_dir="$BUILD_DIR/sdk/output/host/opt/ext-toolchain/lib/gcc/aarch64-buildroot-linux-gnu"
+          sdk_gcc=$(find "$gcc_dir" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort | paste -sd ' ')
+          envrc_gcc=$(sed -n 's|.*--gcc-install-dir=[^ "]*/lib/gcc/aarch64-buildroot-linux-gnu/\([^/ "]*\).*|\1|p' .envrc)
+          {
+            echo '### SDK'
+            echo
+            echo '| | |'
+            echo '|---|---|'
+            echo "| Release | [\`$SDK_TAG\`](https://github.com/$SDK_REPO/releases/tag/$SDK_TAG) |"
+            echo "| gcc (SDK) | \`${sdk_gcc:-not found}\` |"
+            echo "| gcc (.envrc) | \`${envrc_gcc:-not found}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # .envrc points bindgen at this gcc's headers. A mismatch would
+          # silently generate bindings against the wrong (or no) headers.
+          if [ -z "$sdk_gcc" ] || [ "$sdk_gcc" != "$envrc_gcc" ]; then
+            msg="SDK $SDK_TAG ships gcc '${sdk_gcc:-none}' under host/opt/ext-toolchain/lib/gcc/aarch64-buildroot-linux-gnu/, but .envrc hardcodes --gcc-install-dir=.../${envrc_gcc:-?} in BINDGEN_EXTRA_CLANG_ARGS. Update .envrc to match the SDK."
+            echo "::error file=.envrc::$msg"
+            echo "**Error:** $msg" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Pull build image
+        id: image
+        run: |
+          docker pull "$IMAGE"
+          echo "id=$(docker image inspect --format '{{.Id}}' "$IMAGE" | cut -d: -f2)" >> "$GITHUB_OUTPUT"
+          {
+            echo "| Image | \`$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE")\` |"
+            echo "| rustc | \`$(docker run --rm --entrypoint rustc "$IMAGE" --version)\` |"
+            echo "| cargo | \`$(docker run --rm --entrypoint cargo "$IMAGE" --version)\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore cargo registry cache
+        id: cargo-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.BUILD_DIR }}/cargo/registry/index
+            ${{ env.BUILD_DIR }}/cargo/registry/cache
+            ${{ env.BUILD_DIR }}/cargo/git/db
+          key: cargo-home-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-home-v1-
+
+      # Dependencies only: the workspace crates are dropped before saving
+      # (see "Prune target dir"). A different SDK or image starts fresh.
+      - name: Restore target dir cache
+        id: target-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.BUILD_DIR }}/target
+          key: target-v1-${{ steps.sdk.outputs.tag }}-${{ steps.image.outputs.id }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.envrc') }}
+          restore-keys: target-v1-${{ steps.sdk.outputs.tag }}-${{ steps.image.outputs.id }}-
+
+      - name: Build all crates
+        id: build
+        run: .github/scripts/sdk-run.sh cargo build --workspace --all-features --locked
+
+      # The tests are aarch64 binaries, so they are compiled but not run.
+      - name: Compile tests
+        run: .github/scripts/sdk-run.sh cargo test --workspace --all-features --locked --no-run
+
+      - name: Check formatting
+        run: |
+          .github/scripts/sdk-run.sh bash -c '
+            if cargo fmt --version >/dev/null 2>&1; then
+              cargo fmt --all --check
+            else
+              echo "::notice::rustfmt is not installed in the build image, so cargo fmt --check was skipped"
+            fi'
+
+      # Packages every crate and builds it from its package, the way
+      # crates.io will see it, against the other packages rather than the
+      # workspace sources.
+      - name: Dry-run publish
+        run: .github/scripts/sdk-run.sh cargo publish --workspace --locked --dry-run
+
+      # Pull requests and tags only read the caches. A branch push saves
+      # them when its key missed: once per branch and Cargo.lock/SDK/image
+      # combination. Every branch can also restore the caches that master
+      # saved.
+      - name: Save cargo registry cache
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref_type != 'tag' && (steps.build.outcome == 'success' || steps.build.outcome == 'failure') && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.BUILD_DIR }}/cargo/registry/index
+            ${{ env.BUILD_DIR }}/cargo/registry/cache
+            ${{ env.BUILD_DIR }}/cargo/git/db
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      - name: Prune target dir
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref_type != 'tag' && (steps.build.outcome == 'success' || steps.build.outcome == 'failure') && steps.target-cache.outputs.cache-hit != 'true' }}
+        run: |
+          # Workspace crates rebuild on almost every push anyway. The
+          # publish dry run leaves packages and more builds of them.
+          t="$BUILD_DIR/target"
+          rm -rf "$t/package"
+          for d in "$t/debug" "$t/aarch64-unknown-linux-gnu/debug"; do
+            rm -rf "$d"/incremental "$d"/examples "$d"/*.d
+            for dir in crates/*/; do
+              crate=$(basename "$dir")
+              lib=${crate//-/_}
+              rm -rf "$d"/lib"$lib".* "$d"/deps/"$lib"-* "$d"/deps/lib"$lib"-* \
+                "$d"/build/"$crate"-* "$d"/.fingerprint/"$crate"-*
+            done
+          done
+          du -sh "$t" "$t"/*
+
+      - name: Save target dir cache
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref_type != 'tag' && (steps.build.outcome == 'success' || steps.build.outcome == 'failure') && steps.target-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.BUILD_DIR }}/target
+          key: ${{ steps.target-cache.outputs.cache-primary-key }}
+
+  publish:
+    name: Publish to crates.io
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check token
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::The CARGO_REGISTRY_TOKEN secret is not set"
+            exit 1
+          fi
+
+      # Same paths as the build job, so its caches restore here.
+      - name: Prepare build directory
+        run: |
+          echo "BUILD_DIR=$RUNNER_TEMP/build" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP"/build/{sdk,cargo,target}
+
+      - name: Pull build image
+        id: image
+        run: |
+          docker pull "$IMAGE"
+          echo "id=$(docker image inspect --format '{{.Id}}' "$IMAGE" | cut -d: -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Check tag against crate versions
+        id: version
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          packages=$(docker run --rm --entrypoint cargo \
+            --user "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/tmp/cargo \
+            -v "$GITHUB_WORKSPACE":/work/rk-libs-rs:ro -w /work/rk-libs-rs \
+            "$IMAGE" metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.publish != []) | "\(.name) \(.version)"')
+          echo "$packages"
+          if [ -z "$packages" ]; then
+            echo "::error::No publishable packages found"
+            exit 1
+          fi
+          bad=$(awk -v v="$version" '$2 != v' <<< "$packages")
+          if [ -n "$bad" ]; then
+            echo "::error file=Cargo.toml::Tag $GITHUB_REF_NAME does not match the crate versions ($(paste -sd ',' <<< "$bad")). Tag v<version>, or set [workspace.package] version (and the version of the workspace path dependencies) to $version."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "crates=$(cut -d ' ' -f 1 <<< "$packages" | paste -sd ' ')" >> "$GITHUB_OUTPUT"
+
+      - name: Check which crates are on crates.io
+        id: todo
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          CRATES: ${{ steps.version.outputs.crates }}
+        run: |
+          # crates.io asks API clients to identify themselves.
+          ua="$GITHUB_REPOSITORY release workflow (https://github.com/$GITHUB_REPOSITORY)"
+          todo=() exclude=()
+          {
+            echo "### crates.io, version $VERSION"
+            echo
+            echo '| Crate | Status |'
+            echo '|---|---|'
+          } >> "$GITHUB_STEP_SUMMARY"
+          for crate in $CRATES; do
+            code=$(curl -sS --retry 5 --retry-all-errors -o /dev/null -w '%{http_code}' \
+              -A "$ua" "https://crates.io/api/v1/crates/$crate/$VERSION")
+            case $code in
+              200)
+                echo "$crate $VERSION is already on crates.io: skipping it"
+                echo "| $crate | already published, skipped |" >> "$GITHUB_STEP_SUMMARY"
+                exclude+=(--exclude "$crate") ;;
+              404)
+                echo "$crate $VERSION is not on crates.io yet"
+                echo "| $crate | to publish |" >> "$GITHUB_STEP_SUMMARY"
+                todo+=("$crate") ;;
+              *)
+                echo "::error::crates.io answered HTTP $code for $crate $VERSION"
+                exit 1 ;;
+            esac
+          done
+          echo "todo=${todo[*]}" >> "$GITHUB_OUTPUT"
+          echo "exclude=${exclude[*]}" >> "$GITHUB_OUTPUT"
+
+      # The SDK that the build job checked against .envrc.
+      - name: Download and unpack SDK
+        if: steps.todo.outputs.todo != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SDK_TAG: ${{ needs.build.outputs.sdk_tag }}
+        run: .github/scripts/fetch-sdk.sh "$SDK_TAG"
+
+      - name: Restore cargo registry cache
+        if: steps.todo.outputs.todo != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.BUILD_DIR }}/cargo/registry/index
+            ${{ env.BUILD_DIR }}/cargo/registry/cache
+            ${{ env.BUILD_DIR }}/cargo/git/db
+          key: cargo-home-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-home-v1-
+
+      - name: Restore target dir cache
+        if: steps.todo.outputs.todo != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.BUILD_DIR }}/target
+          key: target-v1-${{ needs.build.outputs.sdk_tag }}-${{ steps.image.outputs.id }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.envrc') }}
+          restore-keys: target-v1-${{ needs.build.outputs.sdk_tag }}-${{ steps.image.outputs.id }}-
+
+      # cargo publishes the crates in dependency order (rkblob-sys and
+      # rk-dma-buf-mem before rk-rga and rkcrypto), and packages and verifies
+      # all of them against the SDK before it uploads any.
+      - name: Publish
+        if: steps.todo.outputs.todo != ''
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          SDK_RUN_PASS_ENV: CARGO_REGISTRY_TOKEN
+          EXCLUDE: ${{ steps.todo.outputs.exclude }}
+          TODO: ${{ steps.todo.outputs.todo }}
+        run: |
+          read -ra exclude <<< "$EXCLUDE"
+          .github/scripts/sdk-run.sh cargo publish --workspace --locked "${exclude[@]}"
+          echo "Published: $TODO" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Nothing to publish
+        if: steps.todo.outputs.todo == ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: echo "::notice::Every crate is already on crates.io at version $VERSION"
