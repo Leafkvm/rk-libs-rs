@@ -5,7 +5,9 @@ name: CI
 # build: on every push, pull request and manual run, cross-build all crates
 # with all features for aarch64 against the newest SDK that br-external has
 # published to its GitHub Releases, inside leafkvm/leafkvm:dev. It also
-# compiles (but does not run) the tests, checks formatting when the image has
+# checks that rkblob-sys's checked-in bindings match what bindgen generates
+# from the SDK, compiles (but does not run) the tests, builds the docs
+# without the SDK as docs.rs does, checks formatting when the image has
 # rustfmt, and dry-runs `cargo publish --workspace` so packaging problems
 # show up before a release.
 #
@@ -149,9 +151,55 @@ jobs:
         id: build
         run: .github/scripts/sdk-run.sh cargo build --workspace --all-features --locked
 
+      # docs.rs builds rkblob-sys from its checked-in bindings/ (it has no
+      # SDK). Regenerate them from this SDK and fail if they differ. With
+      # the files deleted, the build script must rerun to recreate them; if
+      # it somehow did not, the deletion itself fails the check.
+      - name: Check rkblob-sys bindings against the SDK
+        env:
+          SDK_TAG: ${{ steps.sdk.outputs.tag }}
+        run: |
+          dir=crates/rkblob-sys/bindings
+          rm -f "$dir"/*.rs
+          .github/scripts/sdk-run.sh env RKBLOB_SYS_WRITE_BINDINGS=1 \
+            cargo build -p rkblob-sys --all-features --locked
+          changes=$(git status --porcelain -- "$dir")
+          if [ -n "$changes" ]; then
+            echo "$changes"
+            git diff --stat -- "$dir"
+            git diff -- "$dir" | head -n 300 || true
+            msg="$dir/ differs from what bindgen generates from SDK $SDK_TAG. Regenerate it in the build image (see .github/scripts/sdk-run.sh) with: RKBLOB_SYS_WRITE_BINDINGS=1 cargo build -p rkblob-sys --all-features, and commit the result."
+            echo "::error file=crates/rkblob-sys/build.rs::$msg"
+            echo "**Error:** $msg" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "$dir/ matches SDK $SDK_TAG"
+
       # The tests are aarch64 binaries, so they are compiled but not run.
       - name: Compile tests
         run: .github/scripts/sdk-run.sh cargo test --workspace --all-features --locked --no-run
+
+      # Like docs.rs: DOCS_RS=1, no SDK, no network, all features, aarch64.
+      # Uses the cargo home filled by the steps above and its own target dir.
+      - name: Build docs without the SDK
+        run: |
+          mkdir -p "$BUILD_DIR/target-docs"
+          docker run --rm \
+            --network none \
+            --entrypoint cargo \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e CARGO_HOME=/work/cargo \
+            -e RUSTUP_HOME=/opt/rustup \
+            -e CARGO_TARGET_DIR=/work/target \
+            -e DOCS_RS=1 \
+            -v "$BUILD_DIR/cargo":/work/cargo \
+            -v "$BUILD_DIR/target-docs":/work/target \
+            -v "$GITHUB_WORKSPACE":/work/rk-libs-rs \
+            -w /work/rk-libs-rs \
+            "$IMAGE" \
+            doc --workspace --all-features --no-deps --locked --offline \
+            --target aarch64-unknown-linux-gnu
 
       - name: Check formatting
         run: |
