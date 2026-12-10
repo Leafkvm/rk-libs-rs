@@ -2,6 +2,12 @@
 name = "rk-kmpp"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust userspace client for the Rockchip KMPP in-kernel video encoder"
+keywords = ["rockchip", "kmpp", "video", "encoder"]
+categories = ["hardware-support", "multimedia::video"]
 
 [dependencies]
 log.workspace = true

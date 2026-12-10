@@ -5,6 +5,9 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+authors = ["LeafKVM Developers <i@kvm.rs>", "lazymio <mio@lazym.io>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/leafkvm/rk-libs-rs"
 
 [workspace.dependencies]
 log = "0.4"
@@ -15,8 +18,10 @@ bindgen = "0.71"
 pkg-config = "0.3"
 bitflags = "2.11"
 
-rkblob-sys = { path = "./crates/rkblob-sys" }
-rk-dma-buf-mem = { path = "./crates/rk-dma-buf-mem" }
-rk-rga = { path = "./crates/rk-rga" }
-rk-kmpp = { path = "./crates/rk-kmpp" }
-rkcrypto = { path = "./crates/rkcrypto" }
+# Keep these versions equal to the workspace version above: crates.io needs
+# them to publish, and the release workflow checks the tag against it.
+rkblob-sys = { path = "./crates/rkblob-sys", version = "0.1.0" }
+rk-dma-buf-mem = { path = "./crates/rk-dma-buf-mem", version = "0.1.0" }
+rk-rga = { path = "./crates/rk-rga", version = "0.1.0" }
+rk-kmpp = { path = "./crates/rk-kmpp", version = "0.1.0" }
+rkcrypto = { path = "./crates/rkcrypto", version = "0.1.0" }

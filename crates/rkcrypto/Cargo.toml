@@ -2,6 +2,12 @@
 name = "rkcrypto"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Safe wrappers for Rockchip librkcrypto: crypto memory, ciphers and OEM OTP keys"
+keywords = ["rockchip", "rkcrypto", "otp"]
+categories = ["hardware-support", "cryptography"]
 
 [dependencies]
 rkblob-sys = { workspace = true, features = ["rkcrypto"] }
