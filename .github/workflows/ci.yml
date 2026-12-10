@@ -152,28 +152,69 @@ jobs:
         run: .github/scripts/sdk-run.sh cargo build --workspace --all-features --locked
 
       # docs.rs builds rkblob-sys from its checked-in bindings/ (it has no
-      # SDK). Regenerate them from this SDK and fail if they differ. With
-      # the files deleted, the build script must rerun to recreate them; if
-      # it somehow did not, the deletion itself fails the check.
+      # SDK). Regenerate them from this SDK and compare:
+      # - a difference (new SDK or image) is a warning: docs.rs still has a
+      #   working, if older, copy;
+      # - a missing file is an error: the published crate would have no
+      #   docs.rs fallback for that feature. So is a checked-in file that was
+      #   not regenerated (build.rs no longer generates it).
+      # The files are deleted first, so the build script must rerun to
+      # recreate them.
       - name: Check rkblob-sys bindings against the SDK
         env:
           SDK_TAG: ${{ steps.sdk.outputs.tag }}
         run: |
           dir=crates/rkblob-sys/bindings
+          regen=".github/scripts/sdk-run.sh env RKBLOB_SYS_WRITE_BINDINGS=1 cargo build -p rkblob-sys --all-features"
           rm -f "$dir"/*.rs
           .github/scripts/sdk-run.sh env RKBLOB_SYS_WRITE_BINDINGS=1 \
             cargo build -p rkblob-sys --all-features --locked
-          changes=$(git status --porcelain -- "$dir")
-          if [ -n "$changes" ]; then
-            echo "$changes"
-            git diff --stat -- "$dir"
-            git diff -- "$dir" | head -n 300 || true
-            msg="$dir/ differs from what bindgen generates from SDK $SDK_TAG. Regenerate it in the build image (see .github/scripts/sdk-run.sh) with: RKBLOB_SYS_WRITE_BINDINGS=1 cargo build -p rkblob-sys --all-features, and commit the result."
-            echo "::error file=crates/rkblob-sys/build.rs::$msg"
+          status=$(git status --porcelain --untracked-files=all -- "$dir")
+          echo "$status"
+          missing=$(sed -n 's/^?? //p' <<< "$status")
+          extra=$(sed -n 's/^ D //p' <<< "$status")
+          changed=$(sed -n 's/^ M //p' <<< "$status")
+          failed=
+          for f in $missing; do
+            msg="$f is not checked in, so the published rkblob-sys has no docs.rs fallback for it. Generate it in the build image with: $regen (with IMAGE and BUILD_DIR set as in this workflow), and commit it."
+            echo "::error file=$f::$msg"
             echo "**Error:** $msg" >> "$GITHUB_STEP_SUMMARY"
-            exit 1
+            failed=1
+          done
+          for f in $extra; do
+            msg="$f is checked in but was not regenerated from SDK $SDK_TAG: build.rs no longer generates it. Delete it."
+            echo "::error file=$f::$msg"
+            echo "**Error:** $msg" >> "$GITHUB_STEP_SUMMARY"
+            failed=1
+          done
+          if [ -n "$changed" ]; then
+            stat=$(git diff --stat -- "$dir")
+            excerpt=$(git diff -- "$dir" | head -n 200 || true)
+            echo "$stat"
+            echo "$excerpt"
+            for f in $changed; do
+              echo "::warning file=$f::$f differs from what bindgen generates from SDK $SDK_TAG (docs.rs would document the checked-in copy). Regenerate it; see the job summary."
+            done
+            {
+              echo "### rkblob-sys bindings differ from SDK $SDK_TAG"
+              echo
+              echo "docs.rs builds from the checked-in copy, which is now out of date. Regenerate in the build image (with \`IMAGE\` and \`BUILD_DIR\` set as in this workflow) and commit \`$dir/\`:"
+              echo
+              echo '```sh'
+              echo "$regen"
+              echo '```'
+              echo
+              echo '```diff'
+              echo "$stat"
+              echo
+              echo "$excerpt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
-          echo "$dir/ matches SDK $SDK_TAG"
+          [ -z "$failed" ] || exit 1
+          # Later steps (docs, dry-run publish) use the checked-in copy.
+          git checkout -- "$dir"
+          [ -n "$changed" ] || echo "$dir/ matches SDK $SDK_TAG"
 
       # The tests are aarch64 binaries, so they are compiled but not run.
       - name: Compile tests
