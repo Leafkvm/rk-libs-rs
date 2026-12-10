@@ -6,6 +6,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Raw FFI bindings to Rockchip librga and librkcrypto, generated with bindgen via pkg-config"
+readme = "README.md"
 keywords = ["rockchip", "rga", "rkcrypto", "ffi"]
 categories = ["external-ffi-bindings", "hardware-support"]
 

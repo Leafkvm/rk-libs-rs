@@ -6,6 +6,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "DMA-BUF buffers allocated from Linux DMA heaps, with mmap and scoped, cache-synced CPU access"
+readme = "README.md"
 keywords = ["rockchip", "dma-buf", "dma-heap"]
 categories = ["hardware-support", "os::linux-apis"]
 

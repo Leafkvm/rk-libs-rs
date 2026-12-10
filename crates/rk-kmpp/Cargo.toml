@@ -6,6 +6,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Pure-Rust userspace client for the Rockchip KMPP in-kernel video encoder"
+readme = "README.md"
 keywords = ["rockchip", "kmpp", "video", "encoder"]
 categories = ["hardware-support", "multimedia::video"]
 

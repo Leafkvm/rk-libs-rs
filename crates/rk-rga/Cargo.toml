@@ -6,6 +6,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Safe wrapper for the Rockchip RGA 2D accelerator (librga) on DMA-BUF buffers"
+readme = "README.md"
 keywords = ["rockchip", "rga", "dma-buf"]
 categories = ["hardware-support", "multimedia::images"]
 
